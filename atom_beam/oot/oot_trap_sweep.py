@@ -28,6 +28,7 @@ import time
 
 import CyRK
 import matplotlib.patheffects as pe
+from matplotlib.colors import LogNorm
 import matplotlib.pyplot as plt
 import numpy as np
 import scipy.constants as sp_const
@@ -63,6 +64,18 @@ MOT_CURRENT_A = fts._envf("OOT_MOT_CURRENT_A", -1.0)
 
 # Centre-ray capture velocity over shift power, waist and detuning
 DESIGN_SCAN = bool(fts._envi("OOT_DESIGN_SCAN", 1))
+
+
+def _envrange(name, default):
+    lo, hi, n = (float(x) for x in os.environ.get(name, default).split(","))
+    return np.linspace(lo, hi, int(n))
+
+
+# Full load-rate scan over shift detuning x waist ("start,stop,n"), replaces the single run
+LOAD_SCAN = bool(fts._envi("OOT_LOAD_SCAN", 0))
+SCAN_DET_MHZ = _envrange("OOT_SCAN_DET_MHZ", "50,150,5")
+SCAN_WAIST_MM = _envrange("OOT_SCAN_WAIST_MM", "2,12,11")
+SCAN_T_C = fts._envf("OOT_SCAN_T_C", 400.0)
 
 TILT = math.radians(fts.BEAM_TILT_DEG)
 U_HAT = fts.U_HAT
@@ -383,6 +396,102 @@ def design_scan(model, norm, s_mm, v_ms):
                       for d in D] for doppler in (True, False)])
     return dict(P=P, w=w, vc_pw=vc_pw, grad=grad, freq=freq, depth=depth, D=D,
                 vc_d=vc_d)
+
+
+def load_rate(data, offs_mm, vc, t_stop, T_c):
+    aux = fts.make_aux(data, offs_mm, vc, t_stop)
+    t_gas = T_c + 273.15
+    flux_in = (0.25 * fts.yb_number_density(t_gas) * fts.mean_speed(t_gas)
+               * data["open_area_m2"])
+    return flux_in * fts.capture_probability(data, aux, T_c).sum() / data["n_launched"]
+
+
+def load_scan(run, model, norm, data, offs_mm, s_mm, v_min_ms, v_max_ms, n_v):
+    """Load rate at SCAN_T_C over shift detuning (MHz) x waist (mm), full capture map each."""
+    sign = np.sign(model["delta_s"])
+    D, W = SCAN_DET_MHZ, SCAN_WAIST_MM
+    c = offs_mm.size // 2
+    rate, vc_peak, vc_ctr, grad, f_u = (np.full((D.size, W.size), np.nan)
+                                        for _ in range(5))
+    run.say(f"load scan: {D.size} detunings {D[0]:g}-{D[-1]:g} MHz x {W.size} waists "
+            f"{W[0]:g}-{W[-1]:g} mm at {SCAN_T_C:g} C, {SHIFT_POWER_W:g} W")
+    t_start = time.time()
+    for k, (i, j) in enumerate(np.ndindex(D.size, W.size), start=1):
+        lasers = build_shift_lasers(sign, waist_m=W[j] * 1e-3,
+                                    detuning_gamma=2 * np.pi * D[i] * 1e6 / osb.GAMMA_S)
+        m = dict(model, lasers=lasers)
+        _, _, vc, t_stop = capture_map(run, m, norm, offs_mm, s_mm, v_min_ms,
+                                       v_max_ms, n_v, verbose=False)
+        rate[i, j] = load_rate(data, offs_mm, vc, t_stop, SCAN_T_C)
+        vc_peak[i, j], vc_ctr[i, j] = vc.max(), vc[c, c]
+        grad[i, j] = osb.gradient_tensor(lasers, gF=GJ)[2, 2] * 1e2
+        f_u[i, j] = trap_freq_hz(m, stiffness(m, U_HAT))
+        el = time.time() - t_start
+        run.log(step=k, scan_detuning_MHz=D[i], scan_waist_mm=W[j],
+                scan_load_rate_per_s=rate[i, j], scan_vc_peak_m_per_s=vc_peak[i, j])
+        run.say(f"  [{k}/{D.size * W.size}] {D[i]:.0f} MHz, w = {W[j]:.2f} mm: "
+                f"rate {rate[i, j]:.3e}/s, v_c peak {vc_peak[i, j]:.1f} / centre "
+                f"{vc_ctr[i, j]:.1f} m/s, grad_z {grad[i, j]:+.1f} G/cm  "
+                f"(ETA {el / k * (D.size * W.size - k) / 60:.0f} min)")
+
+    scan = dict(det_MHz=D, waist_mm=W, rate=rate, vc_peak=vc_peak, vc_centre=vc_ctr,
+                grad_z_G_cm=grad, trap_freq_beam_Hz=f_u, T_c=SCAN_T_C,
+                power_W=SHIFT_POWER_W)
+    np.savez_compressed(run.out("load_scan.npz"), **scan)
+    run.file("load_scan.npz", "load-scan")
+    np.savetxt(run.out("load_scan.csv"),
+               np.column_stack([np.repeat(D, W.size), np.tile(W, D.size),
+                                rate.ravel(), vc_peak.ravel(), vc_ctr.ravel(),
+                                grad.ravel(), f_u.ravel()]),
+               delimiter=",", comments="",
+               header="detuning_MHz,waist_mm,load_rate_per_s,vc_peak_m_per_s,"
+                      "vc_centre_m_per_s,grad_z_G_per_cm,trap_freq_along_beam_Hz")
+    run.file("load_scan.csv", "load-scan-table")
+    run.figure(fig_load_scan(scan), "load_rate_scan", close=True)
+
+    i, j = np.unravel_index(np.nanargmax(rate), rate.shape)
+    run.say(f"best: {D[i]:.0f} MHz, w = {W[j]:.2f} mm -> {rate[i, j]:.3e} atoms/s "
+            f"at {SCAN_T_C:g} C (v_c peak {vc_peak[i, j]:.1f} m/s, "
+            f"grad_z {grad[i, j]:+.1f} G/cm)")
+    return dict(load_scan_best_detuning_MHz=D[i], load_scan_best_waist_mm=W[j],
+                load_scan_best_rate_atoms_per_s=rate[i, j],
+                load_scan_best_vc_peak_m_per_s=vc_peak[i, j],
+                load_scan_best_grad_z_G_per_cm=grad[i, j],
+                load_scan_T_C=SCAN_T_C, load_scan_minutes=(time.time() - t_start) / 60)
+
+
+def fig_load_scan(scan):
+    D, W = scan["det_MHz"], scan["waist_mm"]
+    i, j = np.unravel_index(np.nanargmax(scan["rate"]), scan["rate"].shape)
+    fig, axes = plt.subplots(2, 2, figsize=(14, 11), constrained_layout=True)
+    panels = ((axes[0, 0], scan["rate"], "magma", "load rate [atoms s$^{-1}$]",
+               f"(a) load rate at {scan['T_c']:g} C"),
+              (axes[0, 1], scan["vc_peak"], "viridis", "peak capture velocity [m s$^{-1}$]",
+               "(b) peak capture velocity over the cross-section"),
+              (axes[1, 0], np.abs(scan["grad_z_G_cm"]), "cividis", "|z gradient| [G cm$^{-1}$]",
+               "(c) effective field gradient along z"))
+    for ax, data, cmap, label, title in panels:
+        im = ax.pcolormesh(W, D, data, cmap=cmap, shading="nearest",
+                           norm=LogNorm() if cmap == "cividis" else None)
+        fig.colorbar(im, ax=ax, label=label)
+        ax.plot(W[j], D[i], marker="D", ms=9, color=SHIFT_C, mec="w", mew=1.5,
+                ls="none", label="highest load rate")
+        ax.set_xlabel("shift beam waist w [mm]")
+        ax.set_ylabel("shift detuning |$\\Delta_s$|/2$\\pi$ [MHz]")
+        ax.set_title(title)
+    axes[0, 0].legend(loc="upper right", fontsize=9)
+
+    ax = axes[1, 1]
+    cols = plt.cm.viridis(np.linspace(0, 0.9, D.size))
+    for d, r, col in zip(D, scan["rate"], cols):
+        ax.plot(W, r, "o-", color=col, lw=1.8, ms=4, label=f"{d:.0f} MHz")
+    ax.set_xlabel("shift beam waist w [mm]")
+    ax.set_ylabel("load rate [atoms s$^{-1}$]")
+    ax.set_title("(d) load rate vs waist")
+    ax.legend(fontsize=8, title="|$\\Delta_s$|/2$\\pi$")
+    ax.grid(alpha=0.25)
+    fig.suptitle(f"OOT load-rate scan, {scan['power_W']:g} W over every pass", fontsize=13)
+    return fig
 
 
 def _project(vec, e1, e2):
@@ -814,6 +923,10 @@ def main():
         "mot_reference_current_A": model["mot_current_A"],
         "capture_offset_cells": int(fts.build_offset_grid()[0].size),
         "seed": fts.NOZZLE_SEED,
+        "load_scan": int(LOAD_SCAN),
+        "load_scan_detuning_MHz": SCAN_DET_MHZ.tolist() if LOAD_SCAN else None,
+        "load_scan_waist_mm": SCAN_WAIST_MM.tolist() if LOAD_SCAN else None,
+        "load_scan_T_C": SCAN_T_C,
         "logical_cpus": os.cpu_count(),
     }
 
@@ -858,6 +971,11 @@ def main():
         offs_mm = fts.build_offset_grid()[0]
         s_mm = fts.build_axial_grid()
         c = offs_mm.size // 2
+
+        if LOAD_SCAN:
+            run.finish(summary=fts.json_safe(load_scan(
+                run, model, norm, data, offs_mm, s_mm, v_min_ms, v_max_ms, n_v)))
+            return
 
         v_ms, a_grid, vc, t_stop = capture_map(run, model, norm, offs_mm, s_mm,
                                                v_min_ms, v_max_ms, n_v)

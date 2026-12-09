@@ -65,3 +65,7 @@ read from `atom_beam/nozzle_trace_cache.npz` with its own atom count unless
 | `OOT_COMPARE_MOT` | 0 | also run the coil MOT in the same geometry |
 | `OOT_MOT_CURRENT_A` | -1 | MOT reference current, -1 matches the OOT gradient |
 | `OOT_DESIGN_SCAN` | 1 | shift power / waist / detuning scan on the centre ray |
+| `OOT_LOAD_SCAN` | 0 | full load-rate scan over shift detuning x waist instead of the single run |
+| `OOT_SCAN_DET_MHZ` | 50,150,5 | scan detunings, \|Delta_s\|/2pi, as start,stop,n |
+| `OOT_SCAN_WAIST_MM` | 2,12,11 | scan waists as start,stop,n |
+| `OOT_SCAN_T_C` | 400 | oven temperature the scan's load rate is quoted at |
