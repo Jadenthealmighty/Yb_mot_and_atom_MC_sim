@@ -77,7 +77,7 @@ BEAM_AVG_SAT = _envf("FT_AVG_SAT", 0.1)
 # vertical (z) arm power over horizontal, BEAM_AVG_SAT is the horizontal
 MOT_V_RATIO = _envf("FT_MOT_V_RATIO", 1.0)
 
-NOZZLE_ATOMS = _envi("FT_NOZZLE_ATOMS", 1_200_000_000)
+NOZZLE_ATOMS = _envi("FT_NOZZLE_ATOMS", 600_000_000)
 NOZZLE_CHUNKS = _envi("FT_NOZZLE_CHUNKS", 1500)
 NOZZLE_SEED = _envi("FT_NOZZLE_SEED", 20260903)
 
